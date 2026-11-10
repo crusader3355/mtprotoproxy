@@ -1,5 +1,16 @@
 # Async MTProto Proxy #
 
+> **Этот форк** ([изменения относительно апстрима](CHANGELOG.md)):
+> корректная работа через **upstream SOCKS5** без глобального monkey-patch
+> `socket.socket` (не ломает asyncio на Windows, совместимо с uvloop на Linux),
+> нет утечки fd при ошибках SOCKS-connect, выделенный пул потоков для
+> блокирующих connect(), circuit breaker на upstream (5 ошибок → пауза 60 c),
+> весь вспомогательный трафик (маскировка bad-клиентов, обновление сертификата
+> MASK_HOST, DNS) тоже идёт через SOCKS5, стартовая самопроверка SOCKS5
+> (`SOCKS5 upstream check OK/FAILED`), пропуск определения внешнего IP в SOCKS-режиме,
+> фикс Python 3.14 (`limit=None` в `asyncio.open_connection`).
+> Быстрый старт с SOCKS5: заполните `SOCKS5_*` в *config.py*.
+
 Fast and simple to setup MTProto proxy written in Python.
 
 ## Starting Up ##

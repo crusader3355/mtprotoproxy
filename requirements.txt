@@ -1,0 +1,4 @@
+# Dependencies: PySocks is required when SOCKS5_HOST is set in config.py,
+# cryptography replaces the slow bundled pure-python pyaes AES implementation.
+PySocks>=1.7.1
+cryptography>=42.0

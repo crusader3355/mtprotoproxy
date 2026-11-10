@@ -25,3 +25,14 @@ MODES = {
 
 # Tag for advertising, obtainable from @MTProxybot
 # AD_TAG = "3c09c680b76ee91a4c25ad51f742267d"
+
+# Upstream SOCKS5 proxy (optional). Use when Telegram data centers are not
+# reachable directly (blocks, corporate network): ALL outbound traffic goes
+# through it - DC connections, bad-client masking, MASK_HOST cert fetching.
+# DNS is resolved on the SOCKS5 side (rdns=True), no local DNS lookups.
+# In SOCKS5 mode the startup log prints a self-check line:
+#   SOCKS5 upstream check OK: host:port -> 149.154.175.50:443
+# SOCKS5_HOST = "192.168.1.147"
+# SOCKS5_PORT = 1080
+# SOCKS5_USER = None
+# SOCKS5_PASS = None

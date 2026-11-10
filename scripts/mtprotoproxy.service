@@ -1,0 +1,14 @@
+[Unit]
+Description=Async MTProto Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/mtprotoproxy
+ExecStart=/usr/bin/python3 -u /opt/mtprotoproxy/mtprotoproxy.py /opt/mtprotoproxy/config.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

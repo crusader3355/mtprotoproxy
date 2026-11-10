@@ -19,6 +19,7 @@ import signal
 import os
 import stat
 import traceback
+import concurrent.futures
 
 
 TG_DATACENTER_PORT = 443
@@ -299,18 +300,49 @@ def init_config():
 
 
 def apply_upstream_proxy_settings():
-    # apply socks settings in place
+    # SOCKS5 upstream применяется локально в open_upstream_connection,
+    # чтобы не ломать внутренние сокеты asyncio на Windows
     if config.SOCKS5_HOST and config.SOCKS5_PORT:
-        import socks
-        print_err("Socket-proxy mode activated, it is incompatible with advertising and uvloop")
-        socks.set_default_proxy(socks.PROXY_TYPE_SOCKS5, config.SOCKS5_HOST, config.SOCKS5_PORT,
-                                username=config.SOCKS5_USER, password=config.SOCKS5_PASS)
-        if not hasattr(socket, "origsocket"):
-            socket.origsocket = socket.socket
-            socket.socket = socks.socksocket
-    elif hasattr(socket, "origsocket"):
-        socket.socket = socket.origsocket
-        del socket.origsocket
+        print_err("SOCKS5 upstream mode activated (%s:%s)" % (
+            config.SOCKS5_HOST, config.SOCKS5_PORT))
+
+
+# отдельный пул потоков для блокирующих connect() через SOCKS5,
+# чтобы не истощать default executor asyncio
+_SOCKS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=8, thread_name_prefix="mtg-socks")
+
+
+async def open_upstream_connection(host, port, limit=None, connect_timeout=None):
+    """Открывает TCP-соединение с host:port, через upstream SOCKS5, если он настроен"""
+    if config.SOCKS5_HOST and config.SOCKS5_PORT:
+        return await _open_socks_connection(host, port, limit, connect_timeout)
+    if limit is None:
+        return await asyncio.open_connection(host, port)
+    return await asyncio.open_connection(host, port, limit=limit)
+
+
+async def _open_socks_connection(host, port, limit=None, connect_timeout=None):
+    import socks
+
+    timeout = connect_timeout or config.TG_CONNECT_TIMEOUT
+    sock = socks.socksocket()
+    try:
+        sock.set_proxy(socks.PROXY_TYPE_SOCKS5, config.SOCKS5_HOST, config.SOCKS5_PORT,
+                       username=config.SOCKS5_USER, password=config.SOCKS5_PASS)
+        sock.settimeout(timeout)
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(_SOCKS_EXECUTOR, sock.connect, (host, port))
+        sock.setblocking(False)
+        # limit=None передавать нельзя: на py3.14 StreamReader ломается сравнением с None
+        if limit is None:
+            return await asyncio.open_connection(sock=sock)
+        return await asyncio.open_connection(sock=sock, limit=limit)
+    except Exception:
+        # при любой ошибке сокет должен быть закрыт, иначе при лежачем
+        # upstream каждая неудачная попытка оставляет висеть fd
+        sock.close()
+        raise
 
 
 def try_use_cryptography_module():
@@ -487,13 +519,45 @@ myrandom = MyRandom()
 
 class TgConnectionPool:
     MAX_CONNS_IN_POOL = 16
+    SOCKS_BREAKER_THRESHOLD = 5
+    SOCKS_BREAKER_COOLDOWN = 60
 
     def __init__(self):
         self.pools = {}
+        self._socks_failures = 0
+        self._socks_blocked_until = 0
+
+    def is_socks_upstream_down(self):
+        return self._socks_blocked_until > time.time()
+
+    def note_socks_result(self, success):
+        if success:
+            self._socks_failures = 0
+            self._socks_blocked_until = 0
+            return
+
+        self._socks_failures += 1
+        if (self._socks_failures >= self.SOCKS_BREAKER_THRESHOLD and
+                not self.is_socks_upstream_down()):
+            self._socks_blocked_until = time.time() + self.SOCKS_BREAKER_COOLDOWN
+            print_err("SOCKS5 upstream failed %d times in a row, pausing connection "
+                      "attempts for %ds" % (self._socks_failures, self.SOCKS_BREAKER_COOLDOWN))
 
     async def open_tg_connection(self, host, port, init_func=None):
-        task = asyncio.open_connection(host, port, limit=get_to_clt_bufsize())
-        reader_tgt, writer_tgt = await asyncio.wait_for(task, timeout=config.TG_CONNECT_TIMEOUT)
+        socks_mode = bool(config.SOCKS5_HOST and config.SOCKS5_PORT)
+        if socks_mode and self.is_socks_upstream_down():
+            raise ConnectionAbortedError("SOCKS5 upstream is down (circuit breaker open)")
+
+        try:
+            task = open_upstream_connection(host, port, limit=get_to_clt_bufsize())
+            reader_tgt, writer_tgt = await asyncio.wait_for(task, timeout=config.TG_CONNECT_TIMEOUT)
+        except (OSError, asyncio.TimeoutError):
+            if socks_mode:
+                self.note_socks_result(False)
+            raise
+
+        if socks_mode:
+            self.note_socks_result(True)
 
         set_keepalive(writer_tgt.get_extra_info("socket"))
         set_bufsizes(writer_tgt.get_extra_info("socket"), get_to_clt_bufsize(), get_to_tg_bufsize())
@@ -1058,7 +1122,7 @@ async def handle_bad_client(reader_clt, writer_clt, handshake):
     writer_srv = None
     try:
         host = mask_host_cached_ip or config.MASK_HOST
-        task = asyncio.open_connection(host, config.MASK_PORT, limit=BUF_SIZE)
+        task = open_upstream_connection(host, config.MASK_PORT, limit=BUF_SIZE)
         reader_srv, writer_srv = await asyncio.wait_for(task, timeout=CONNECT_TIMEOUT)
         if not mask_host_cached_ip:
             mask_host_cached_ip = writer_srv.get_extra_info("peername")[0]
@@ -1380,13 +1444,14 @@ async def do_direct_handshake(proto_tag, dc_idx, dec_key_and_iv=None):
     try:
         reader_tgt, writer_tgt = await tg_connection_pool.get_connection(dc, TG_DATACENTER_PORT)
     except ConnectionRefusedError as E:
-        print_err("Got connection refused while trying to connect to", dc, TG_DATACENTER_PORT)
+        print_err("Got connection refused while trying to connect to", dc, TG_DATACENTER_PORT,
+                  ":", repr(E))
         return False
     except ConnectionAbortedError as E:
         print_err("The Telegram server connection is bad: %d (%s %s) %s" % (dc_idx, dc, TG_DATACENTER_PORT, E))
         return False
     except (OSError, asyncio.TimeoutError) as E:
-        print_err("Unable to connect to", dc, TG_DATACENTER_PORT)
+        print_err("Unable to connect to", dc, TG_DATACENTER_PORT, ":", repr(E))
         return False
 
     while True:
@@ -1940,7 +2005,7 @@ async def get_encrypted_cert(host, port, server_name):
         except asyncio.IncompleteReadError:
             return 0, b""
 
-    reader, writer = await asyncio.open_connection(host, port)
+    reader, writer = await open_upstream_connection(host, port)
     writer.write(gen_tls_client_hello_msg(server_name))
     await writer.drain()
 
@@ -2112,9 +2177,41 @@ async def update_middle_proxy_info():
         await asyncio.sleep(config.PROXY_INFO_UPDATE_PERIOD)
 
 
+def check_socks5_upstream():
+    # блокирующая стартовая проверка upstream SOCKS5: сразу видно в логе,
+    # что именно сломано - WG-туннель, сервер SOCKS или учётные данные
+    if not (config.SOCKS5_HOST and config.SOCKS5_PORT):
+        return
+
+    import socks
+
+    dc = TG_DATACENTERS_V4[0]
+    sock = socks.socksocket()
+    try:
+        sock.set_proxy(socks.PROXY_TYPE_SOCKS5, config.SOCKS5_HOST, config.SOCKS5_PORT,
+                       username=config.SOCKS5_USER, password=config.SOCKS5_PASS)
+        sock.settimeout(config.TG_CONNECT_TIMEOUT)
+        sock.connect((dc, TG_DATACENTER_PORT))
+        print_err("SOCKS5 upstream check OK: %s:%s -> %s:%d" % (
+            config.SOCKS5_HOST, config.SOCKS5_PORT, dc, TG_DATACENTER_PORT))
+    except Exception as E:
+        print_err("SOCKS5 upstream check FAILED: %s:%s -> %s:%d, error: %r" % (
+            config.SOCKS5_HOST, config.SOCKS5_PORT, dc, TG_DATACENTER_PORT, E))
+        print_err("Telegram servers will be unreachable until the tunnel, "
+                  "SOCKS5 server or credentials are fixed")
+    finally:
+        sock.close()
+
+
 def init_ip_info():
     global my_ip_info
     global disable_middle_proxy
+
+    if config.SOCKS5_HOST and config.SOCKS5_PORT:
+        # в режиме upstream SOCKS5 прямого выхода в интернет обычно нет,
+        # внешний IP не нужен, а синхронные запросы только задерживают старт
+        print_err("SOCKS5 upstream mode, skipping external IP detection")
+        return
 
     def get_ip_from_url(url):
         TIMEOUT = 5
@@ -2360,6 +2457,7 @@ def main():
     init_config()
     ensure_users_in_user_stats()
     apply_upstream_proxy_settings()
+    check_socks5_upstream()
     init_ip_info()
     print_tg_info()
 
