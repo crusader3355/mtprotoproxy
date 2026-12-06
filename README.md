@@ -10,6 +10,11 @@
 > (`SOCKS5 upstream check OK/FAILED`), пропуск определения внешнего IP в SOCKS-режиме,
 > фикс Python 3.14 (`limit=None` в `asyncio.open_connection`).
 > Быстрый старт с SOCKS5: заполните `SOCKS5_*` в *config.py*.
+>
+> **Watchdog** ([scripts/watchdog.py](scripts/watchdog.py)): супервизор,
+> который следит за прокси (fake-TLS проба каждые N секунд) и перезапускает
+> его при отказах или падении процесса. Установка службой на Windows:
+> [scripts/install_service.bat](scripts/install_service.bat) (NSSM).
 
 Fast and simple to setup MTProto proxy written in Python.
 

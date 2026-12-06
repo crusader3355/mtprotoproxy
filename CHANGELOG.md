@@ -50,3 +50,21 @@
 - Python 3.14 fix: passing `limit=None` to `asyncio.open_connection` crashed
   inside `StreamReader` (`'<=' not supported between instances of 'NoneType'
   and 'int'`); the helper omits `limit` unless set.
+
+## Watchdog (scripts/watchdog.py)
+
+- Supervisor process: spawns mtprotoproxy as a child, every `WD_CHECK_INTERVAL`
+  seconds (default 30) performs a fake-TLS handshake probe on 127.0.0.1:PORT
+  using the first secret from config.py — the same handshake real clients use,
+  so a wedged event loop (port still listening but nothing answering) is
+  detected, not just a dead process.
+- Restarts the proxy after `WD_FAIL_THRESHOLD` consecutive failures (default 3)
+  or immediately if the child process exits. Restarts are logged to
+  `watchdog.log` (rotated).
+- If SOCKS5 is configured, additionally probes the upstream and logs state
+  changes; upstream failures do NOT trigger a restart (restarting cannot fix
+  a dead tunnel).
+- A pid file kills leftover proxies after a hard service stop, so a restarted
+  watchdog never hits "address already in use".
+- Install as a Windows service: `scripts/install_service.bat` (NSSM); the
+  script also removes an old standalone MTProtoProxy service.
