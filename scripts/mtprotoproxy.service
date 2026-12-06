@@ -1,12 +1,14 @@
 [Unit]
-Description=Async MTProto Proxy
+Description=Async MTProto Proxy (supervised)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=/opt/mtprotoproxy
-ExecStart=/usr/bin/python3 -u /opt/mtprotoproxy/mtprotoproxy.py /opt/mtprotoproxy/config.py
+# supervisor mode: probes the proxy and restarts it on failures;
+# systemd Restart=always is an extra safety net for the supervisor itself
+ExecStart=/usr/bin/python3 -u /opt/mtprotoproxy/mtprotoproxy.py --supervise /opt/mtprotoproxy/config.py
 Restart=always
 RestartSec=5
 

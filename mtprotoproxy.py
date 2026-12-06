@@ -20,6 +20,9 @@ import os
 import stat
 import traceback
 import concurrent.futures
+import subprocess
+import logging
+import logging.handlers
 
 
 TG_DATACENTER_PORT = 443
@@ -267,6 +270,13 @@ def init_config():
 
     # drop connection if no data from telegram server for this many seconds
     conf_dict.setdefault("TG_READ_TIMEOUT", 60)
+
+    # supervisor mode (--supervise): health-check period, consecutive failures
+    # before restart, probe timeout, delay before respawning the proxy
+    conf_dict.setdefault("WATCHDOG_INTERVAL", 30)
+    conf_dict.setdefault("WATCHDOG_FAIL_THRESHOLD", 3)
+    conf_dict.setdefault("WATCHDOG_PROBE_TIMEOUT", 5)
+    conf_dict.setdefault("WATCHDOG_RESTART_DELAY", 5)
 
     # listen address for IPv4
     conf_dict.setdefault("LISTEN_ADDR_IPV4", "0.0.0.0")
@@ -2508,5 +2518,191 @@ def main():
     loop.close()
 
 
+SUPERVISOR_PID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "proxy.pid")
+
+
+def build_tls_probe(secret):
+    # клиентский fake-TLS handshake: digest = HMAC(secret, msg) XOR (0*28 + ts)
+    DIGEST_POS = 11
+    DIGEST_LEN = 32
+
+    body = bytearray()
+    body += b"\x03\x03" + myrandom.getrandbytes(32)
+    body += b"\x20" + myrandom.getrandbytes(32)
+    body += b"\x13\x01" + b"\x00"
+    body += myrandom.getrandbytes(700)
+    rec = bytearray()
+    rec += b"\x16\x03\x01" + int.to_bytes(4 + len(body), 2, "big")
+    rec += b"\x01" + int.to_bytes(len(body), 3, "big") + body
+    msg = bytes(rec)
+
+    zeroed = msg[:DIGEST_POS] + b"\x00" * DIGEST_LEN + msg[DIGEST_POS+DIGEST_LEN:]
+    mac = hmac.new(secret, zeroed, hashlib.sha256).digest()
+    ts = int.to_bytes(int(time.time()) % 2**32, 4, "little")
+    digest = bytes(a ^ b for a, b in zip(mac, b"\x00" * (DIGEST_LEN-4) + ts))
+    return zeroed[:DIGEST_POS] + digest + zeroed[DIGEST_POS+DIGEST_LEN:]
+
+
+def supervisor_health_check(port, secret, timeout):
+    # True, если прокси ответил на fake-TLS handshake ServerHello;
+    # ловит и мёртвый процесс, и зависший цикл событий (порт слушается,
+    # но ничего не отвечает)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            if secret:
+                s.sendall(build_tls_probe(secret))
+                return s.recv(1) == b"\x16"
+            # tls-режим выключен в конфиге - слабая проверка: порт слушается
+            return True
+    except OSError:
+        return False
+
+
+def supervisor_upstream_check():
+    import socks
+
+    sock = socks.socksocket()
+    try:
+        sock.set_proxy(socks.PROXY_TYPE_SOCKS5, config.SOCKS5_HOST, config.SOCKS5_PORT,
+                       username=config.SOCKS5_USER, password=config.SOCKS5_PASS)
+        sock.settimeout(config.WATCHDOG_PROBE_TIMEOUT)
+        sock.connect((TG_DATACENTERS_V4[0], TG_DATACENTER_PORT))
+        return True
+    except Exception:
+        return False
+    finally:
+        sock.close()
+
+
+def kill_pid_tree(pid, log):
+    # страховка от сирот после жёсткого убийства службы: гасим прокси по pid-файлу
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"],
+                                 capture_output=True, text=True).stdout
+            if "python" not in out.lower():
+                return
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+        else:
+            os.kill(pid, signal.SIGKILL)
+        log.info("killed leftover proxy pid %d", pid)
+    except OSError:
+        pass
+
+
+def run_supervisor():
+    log = logging.getLogger("mtproto-supervisor")
+    log.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    log_dir = os.path.dirname(os.path.abspath(__file__))
+    fh = logging.handlers.RotatingFileHandler(
+        os.path.join(log_dir, "supervisor.log"), maxBytes=1024*1024,
+        backupCount=3, encoding="utf-8")
+    fh.setFormatter(fmt)
+    log.addHandler(fh)
+    sh = logging.StreamHandler()
+    sh.setFormatter(fmt)
+    log.addHandler(sh)
+
+    init_config()
+
+    secret = None
+    if config.MODES["tls"] and config.USERS:
+        try:
+            secret = bytes.fromhex(next(iter(config.USERS.values())))
+        except (ValueError, TypeError):
+            log.warning("bad secret in config, falling back to TCP-only probe")
+    if not secret:
+        log.info("tls mode or users not configured, using plain TCP probe")
+
+    cmd = [sys.executable, "-u", os.path.abspath(__file__)] + sys.argv[1:]
+    use_socks_probe = bool(config.SOCKS5_HOST and config.SOCKS5_PORT)
+
+    # добить возможную сироту от прошлого запуска, иначе словим "address in use"
+    if os.path.isfile(SUPERVISOR_PID_FILE):
+        try:
+            kill_pid_tree(int(open(SUPERVISOR_PID_FILE).read().strip()), log)
+        except (ValueError, OSError):
+            pass
+
+    log.info("supervisor started: probe 127.0.0.1:%d every %ds, restart after %d failures",
+             config.PORT, config.WATCHDOG_INTERVAL, config.WATCHDOG_FAIL_THRESHOLD)
+
+    proc = None
+    fails = 0
+    upstream_was_ok = None
+    try:
+        while True:
+            if proc is None:
+                proc = subprocess.Popen(cmd)
+                with open(SUPERVISOR_PID_FILE, "w") as f:
+                    f.write(str(proc.pid))
+                log.info("proxy started, pid %d", proc.pid)
+                time.sleep(3)
+                fails = 0
+                continue
+
+            if proc.poll() is not None:
+                log.warning("proxy exited with code %s, restarting", proc.returncode)
+                kill_pid_tree(proc.pid, log)
+                proc = None
+                time.sleep(config.WATCHDOG_RESTART_DELAY)
+                continue
+
+            if supervisor_health_check(config.PORT, secret, config.WATCHDOG_PROBE_TIMEOUT):
+                if fails:
+                    log.info("health check recovered after %d failures", fails)
+                fails = 0
+
+                if use_socks_probe:
+                    try:
+                        up = supervisor_upstream_check()
+                    except ImportError:
+                        up = None
+                    if up is not None and up != upstream_was_ok:
+                        if up:
+                            log.info("SOCKS5 upstream is OK again")
+                        else:
+                            log.warning("SOCKS5 upstream is DOWN (restart will not help - "
+                                        "check tunnel/proxy server/credentials)")
+                        upstream_was_ok = up
+            else:
+                fails += 1
+                log.warning("health check failed (%d/%d)", fails, config.WATCHDOG_FAIL_THRESHOLD)
+                if fails >= config.WATCHDOG_FAIL_THRESHOLD:
+                    log.error("proxy is not responding, restarting")
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=10)
+                    except Exception as E:
+                        log.warning("failed to kill proxy pid %s: %r", proc.pid, E)
+                    proc = None
+                    time.sleep(config.WATCHDOG_RESTART_DELAY)
+                    continue
+
+            time.sleep(config.WATCHDOG_INTERVAL)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=10)
+            except Exception:
+                pass
+        try:
+            os.unlink(SUPERVISOR_PID_FILE)
+        except OSError:
+            pass
+        log.info("supervisor stopped")
+
+
 if __name__ == "__main__":
-    main()
+    if "--supervise" in sys.argv:
+        # режим автономной службы: этот же файл запускается дочерним процессом
+        # в обычном режиме, родитель следит за ним и перезапускает при отказах
+        sys.argv.remove("--supervise")
+        run_supervisor()
+    else:
+        main()

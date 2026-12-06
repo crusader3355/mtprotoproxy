@@ -36,3 +36,13 @@ MODES = {
 # SOCKS5_PORT = 1080
 # SOCKS5_USER = None
 # SOCKS5_PASS = None
+
+# Supervisor mode (python mtprotoproxy.py --supervise): the same file spawns
+# itself as a child proxy process, probes it every WATCHDOG_INTERVAL seconds
+# with a fake-TLS handshake and restarts it after WATCHDOG_FAIL_THRESHOLD
+# consecutive failures or if the child exits. Installed as a Windows service
+# via scripts/install_service.bat.
+# WATCHDOG_INTERVAL = 30
+# WATCHDOG_FAIL_THRESHOLD = 3
+# WATCHDOG_PROBE_TIMEOUT = 5
+# WATCHDOG_RESTART_DELAY = 5

@@ -11,10 +11,11 @@
 > фикс Python 3.14 (`limit=None` в `asyncio.open_connection`).
 > Быстрый старт с SOCKS5: заполните `SOCKS5_*` в *config.py*.
 >
-> **Watchdog** ([scripts/watchdog.py](scripts/watchdog.py)): супервизор,
-> который следит за прокси (fake-TLS проба каждые N секунд) и перезапускает
-> его при отказах или падении процесса. Установка службой на Windows:
-> [scripts/install_service.bat](scripts/install_service.bat) (NSSM).
+> **Автономная служба** (`--supervise`): тот же файл в режиме супервизора —
+> запускает прокси дочерним процессом, следит за ним (fake-TLS проба каждые
+> `WATCHDOG_INTERVAL` секунд) и перезапускает при отказах или падении.
+> Установка службой на Windows: [scripts/install_service.bat](scripts/install_service.bat)
+> (NSSM), на Linux — [scripts/mtprotoproxy.service](scripts/mtprotoproxy.service) (systemd).
 
 Fast and simple to setup MTProto proxy written in Python.
 
